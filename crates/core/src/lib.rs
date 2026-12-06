@@ -101,6 +101,9 @@ pub mod table;
 #[cfg(any(test, feature = "integration_test"))]
 pub mod test_utils;
 
+#[cfg(test)]
+mod datafusion_dependency;
+
 #[cfg(feature = "datafusion")]
 pub mod delta_datafusion;
 pub mod writer;
