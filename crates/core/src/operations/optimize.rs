@@ -302,6 +302,8 @@ pub struct OptimizeBuilder<'a> {
     min_commit_interval: Option<Duration>,
     /// Compaction rewrites a file when more than this share of its rows is deleted
     max_deleted_rows_ratio: f64,
+    /// Upper bound on the input bytes Z-ordered together in one bin
+    z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
 }
 
 impl<'a> OptimizeBuilder<'a> {
@@ -322,6 +324,7 @@ impl<'a> OptimizeBuilder<'a> {
             session: None,
             session_fallback_policy: SessionFallbackPolicy::default(),
             max_deleted_rows_ratio: DEFAULT_MAX_DELETED_ROWS_RATIO,
+            z_order_max_input_bytes_per_bin: None,
         }
     }
 
@@ -397,6 +400,20 @@ impl<'a> OptimizeBuilder<'a> {
     /// Defaults to `0.05`, the same as Spark. Must be between `0.0` and `1.0`; `1.0` turns this off.
     pub fn with_max_deleted_rows_ratio(mut self, ratio: f64) -> Self {
         self.max_deleted_rows_ratio = ratio;
+        self
+    }
+
+    /// Z-order each partition in bins of at most `limit` input bytes instead of sorting the
+    /// whole partition at once. Files are grouped whole using the sizes in the Delta log, and
+    /// each bin is sorted on its own, so bins can cover overlapping key ranges. Planning fails
+    /// if a single file is larger than `limit`. Compaction ignores this setting.
+    ///
+    /// A rewritten file can be larger than `limit`: each bin's output is written to the target
+    /// file size, and sorted data can compress differently than its inputs. A later run with the
+    /// same limit can then fail on that file. With [`Self::with_min_commit_interval`] this
+    /// includes a retry after a bin failed, so recovering can require raising the limit.
+    pub fn with_z_order_max_input_bytes_per_bin(mut self, limit: NonZeroU64) -> Self {
+        self.z_order_max_input_bytes_per_bin = Some(limit);
         self
     }
 
@@ -479,6 +496,7 @@ impl<'a> std::future::IntoFuture for OptimizeBuilder<'a> {
                 this.filters,
                 this.target_size.to_owned(),
                 this.max_deleted_rows_ratio,
+                this.z_order_max_input_bytes_per_bin,
                 writer_properties,
                 session,
             )
@@ -572,10 +590,10 @@ enum OptimizeOperations {
     /// Bins keep partition file order, stop at ordinal gaps, and stop at
     /// skipped large files. Bins of size 1 are dropped.
     Compact(HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>),
-    /// Plan to Z-order each partition
+    /// Plan to Z-order each partition, as one bin unless an input size limit splits it
     ZOrder(
         Vec<String>,
-        HashMap<String, (IndexMap<String, Scalar>, MergeBin)>,
+        HashMap<String, (IndexMap<String, Scalar>, Vec<MergeBin>)>,
     ),
     // TODO: Sort
 }
@@ -644,6 +662,8 @@ pub struct MergeTaskParameters {
     input_parameters: OptimizeInput,
     /// Budget for rolled files awaiting upload, shared by every task of this optimize run.
     upload_budget: UploadBudget,
+    /// Tags stamped on files this run adds. Compaction leaves this empty.
+    file_tags: Option<HashMap<String, Option<String>>>,
 }
 
 /// A stream of record batches, with a ParquetError on failure.
@@ -773,6 +793,9 @@ impl MergePlan {
 
         let add_actions = writer.close().await?.into_iter().map(|mut add| {
             add.data_change = false;
+            if let Some(tags) = &task_parameters.file_tags {
+                add.tags = Some(tags.clone());
+            }
 
             let size = add.size;
 
@@ -875,7 +898,7 @@ impl MergePlan {
                 .collect(),
             OptimizeOperations::ZOrder(_, bins) => bins
                 .values()
-                .flat_map(|(_, bin)| bin.iter())
+                .flat_map(|(_, bins)| bins.iter().flat_map(MergeBin::iter))
                 .cloned()
                 .collect(),
         };
@@ -953,7 +976,10 @@ impl MergePlan {
                 // to either compute the new value or obtain the old one then write these batches
                 let log_store = log_store.clone();
                 futures::stream::iter(bins)
-                    .map(move |(_, (partition, files))| {
+                    .flat_map(|(_, (partition, bins))| {
+                        futures::stream::iter(bins).map(move |bin| (partition.clone(), bin))
+                    })
+                    .map(move |(partition, files)| {
                         let batch_stream = Self::read_zorder(
                             files.clone(),
                             exec_context.clone(),
@@ -1078,6 +1104,7 @@ pub async fn create_merge_plan(
         filters,
         target_size,
         DEFAULT_MAX_DELETED_ROWS_RATIO,
+        None,
         writer_properties,
         session,
     )
@@ -1093,6 +1120,7 @@ async fn create_merge_plan_with_deleted_rows_ratio(
     filters: &[FilterLiteral<'_>],
     target_size: Option<NonZeroU64>,
     max_deleted_rows_ratio: f64,
+    z_order_max_input_bytes_per_bin: Option<NonZeroU64>,
     writer_properties: DeltaWriterProperties,
     session: SessionState,
 ) -> Result<MergePlan, DeltaTableError> {
@@ -1103,6 +1131,10 @@ async fn create_merge_plan_with_deleted_rows_ratio(
     let writer_properties =
         writer_properties.apply_parquet_default(|| Ok(OPTIMIZE_PARQUET_PROPERTIES.clone()))?;
     let partitions_keys = snapshot.metadata().partition_columns();
+    let file_tags = match &optimize_type {
+        OptimizeType::Compact => None,
+        OptimizeType::ZOrder(columns) => Some(zorder_file_tags(columns, target_size.get())?),
+    };
 
     let (operations, metrics, planner_stats) = match optimize_type {
         OptimizeType::Compact => {
@@ -1124,6 +1156,8 @@ async fn create_merge_plan_with_deleted_rows_ratio(
                 snapshot,
                 partitions_keys,
                 filters,
+                z_order_max_input_bytes_per_bin,
+                target_size,
             )
             .await?
         }
@@ -1156,9 +1190,12 @@ async fn create_merge_plan_with_deleted_rows_ratio(
         planner_stats,
         task_parameters: Arc::new(MergeTaskParameters {
             file_schema,
-            writer_properties: writer_properties.apply_table_stats(snapshot.table_configuration()),
+            writer_properties: writer_properties
+                .apply_table_stats(snapshot.table_configuration())
+                .apply_table_format(snapshot.table_configuration())?,
             input_parameters,
             upload_budget,
+            file_tags,
         }),
         read_table_version: snapshot.version(),
         read_session: Arc::new(session),
@@ -1406,6 +1443,61 @@ async fn build_compaction_plan(
     ))
 }
 
+/// Add-file tag holding the JSON list of columns a z-order run clustered by.
+const ZORDER_BY_TAG: &str = "ZCUBE_ZORDER_BY";
+/// Add-file tag holding the curve used to cluster the file.
+const ZORDER_CURVE_TAG: &str = "ZCUBE_ZORDER_CURVE";
+/// Add-file tag holding the target file size of the z-order run, in bytes.
+const OPTIMIZE_TARGET_SIZE_TAG: &str = "OPTIMIZE_TARGET_SIZE";
+/// Curve name written for files clustered by this z-order implementation.
+const ZORDER_CURVE_NAME: &str = "zorder";
+
+fn zorder_file_tags(
+    columns: &[String],
+    target_size: u64,
+) -> Result<HashMap<String, Option<String>>, DeltaTableError> {
+    let zorder_by = serde_json::to_string(columns).map_err(|err| {
+        DeltaTableError::Generic(format!("failed to encode z-order columns: {err}"))
+    })?;
+    Ok(HashMap::from([
+        (ZORDER_BY_TAG.to_string(), Some(zorder_by)),
+        (
+            ZORDER_CURVE_TAG.to_string(),
+            Some(ZORDER_CURVE_NAME.to_string()),
+        ),
+        (
+            OPTIMIZE_TARGET_SIZE_TAG.to_string(),
+            Some(target_size.to_string()),
+        ),
+    ]))
+}
+
+/// A file is already z-ordered when its tags name this curve, these columns, and this target size,
+/// and it has no deletion vector. A DELETE keeps the tags on the re-added file, so a file with a
+/// deletion vector is rewritten to purge the deleted rows.
+fn add_already_zordered(add: &Add, columns: &[String], target_size: u64) -> bool {
+    if add.deletion_vector.is_some() {
+        return false;
+    }
+    let Some(tags) = add.tags.as_ref() else {
+        return false;
+    };
+    match tags.get(ZORDER_CURVE_TAG) {
+        Some(Some(curve)) if curve == ZORDER_CURVE_NAME => {}
+        _ => return false,
+    }
+    match tags.get(OPTIMIZE_TARGET_SIZE_TAG) {
+        Some(Some(size)) if size.parse::<u64>().ok() == Some(target_size) => {}
+        _ => return false,
+    }
+    let Some(Some(zorder_by)) = tags.get(ZORDER_BY_TAG) else {
+        return false;
+    };
+    serde_json::from_str::<Vec<String>>(zorder_by)
+        .ok()
+        .is_some_and(|parsed| parsed == columns)
+}
+
 /// Validates that a z-order column path exists in the schema, supporting nested
 /// struct fields via dot notation (e.g., "meta.field_a").
 fn validate_zorder_column(schema: &StructType, column: &str) -> Result<(), DeltaTableError> {
@@ -1437,6 +1529,8 @@ async fn build_zorder_plan(
     snapshot: &EagerSnapshot,
     partition_keys: &[String],
     filters: &[FilterLiteral<'_>],
+    max_input_bytes_per_bin: Option<NonZeroU64>,
+    target_size: NonZeroU64,
 ) -> Result<(OptimizeOperations, Metrics, PlannerStats), DeltaTableError> {
     if zorder_columns.is_empty() {
         return Err(DeltaTableError::Generic(
@@ -1456,7 +1550,10 @@ async fn build_zorder_plan(
         validate_zorder_column(snapshot.schema().as_ref(), col)?;
     }
 
-    // For now, just be naive and optimize all files in each selected partition.
+    // Skip a partition when every file was already z-ordered on these columns
+    // at this target size. A new file, a different column list, or a different
+    // target size rewrites the whole partition. Remaining partitions are split
+    // into bins if an input limit is set.
     let mut metrics = Metrics::default();
 
     let mut partition_files: HashMap<String, (IndexMap<String, Scalar>, MergeBin)> = HashMap::new();
@@ -1486,19 +1583,143 @@ async fn build_zorder_plan(
             "built zorder partition plan"
         );
     }
+    let target_size = target_size.get();
+    partition_files.retain(|_, (_, bin)| {
+        let already_zordered = bin
+            .iter()
+            .all(|add| add_already_zordered(add, &zorder_columns, target_size));
+        if already_zordered {
+            metrics.total_files_skipped += bin.len();
+            false
+        } else {
+            true
+        }
+    });
     metrics.partitions_optimized = partition_files.len() as u64;
 
-    let max_bin_span_files = partition_files
+    let mut operations = HashMap::with_capacity(partition_files.len());
+    // Sorted so the oversized file error does not depend on HashMap order
+    for (part, (partition, files)) in partition_files
+        .into_iter()
+        .sorted_unstable_by(|(a, _), (b, _)| a.cmp(b))
+    {
+        let bins = plan_zorder_bins(files, max_input_bytes_per_bin)?;
+        operations.insert(part, (partition, bins));
+    }
+
+    let max_bin_span_files = operations
         .values()
-        .map(|(_, bin)| bin.len())
+        .flat_map(|(_, bins)| bins.iter().map(MergeBin::len))
         .max()
         .unwrap_or(0);
-    let operation = OptimizeOperations::ZOrder(zorder_columns, partition_files);
+    let operation = OptimizeOperations::ZOrder(zorder_columns, operations);
     Ok((
         operation,
         metrics,
         PlannerStats::z_order(max_bin_span_files),
     ))
+}
+
+/// Splits one partition's files into Z-order bins, keeping file order and starting a new bin
+/// before the next file would push the current one past `max_input_bytes`.
+fn plan_zorder_bins(
+    files: MergeBin,
+    max_input_bytes: Option<NonZeroU64>,
+) -> Result<Vec<MergeBin>, DeltaTableError> {
+    let Some(limit) = max_input_bytes.map(NonZeroU64::get) else {
+        return Ok(vec![files]);
+    };
+    let mut bins = Vec::new();
+    let mut current = MergeBin::new();
+    for add in files {
+        let size = add.size.max(0) as u64;
+        if size > limit {
+            return Err(DeltaTableError::Generic(format!(
+                "Z-order input file {} is {size} bytes, larger than the limit of {limit} bytes per bin",
+                add.path
+            )));
+        }
+        if !current.is_empty() && current.total_file_size().saturating_add(size) > limit {
+            bins.push(std::mem::replace(&mut current, MergeBin::new()));
+        }
+        current.add(add);
+    }
+    if !current.is_empty() {
+        bins.push(current);
+    }
+    Ok(bins)
+}
+
+#[cfg(test)]
+mod zorder_tag_tests {
+    use super::*;
+
+    fn tagged(columns: &str, curve: &str, size: &str) -> Add {
+        Add {
+            path: "part.parquet".to_string(),
+            partition_values: HashMap::new(),
+            size: 1,
+            modification_time: 0,
+            data_change: false,
+            stats: None,
+            tags: Some(HashMap::from([
+                (ZORDER_BY_TAG.to_string(), Some(columns.to_string())),
+                (ZORDER_CURVE_TAG.to_string(), Some(curve.to_string())),
+                (OPTIMIZE_TARGET_SIZE_TAG.to_string(), Some(size.to_string())),
+            ])),
+            deletion_vector: None,
+            base_row_id: None,
+            default_row_commit_version: None,
+            clustering_provider: None,
+        }
+    }
+
+    #[test]
+    fn zorder_tags_match_only_the_same_columns_curve_and_size() {
+        let columns = vec!["id".to_string(), "value".to_string()];
+        assert!(add_already_zordered(
+            &tagged("[\"id\",\"value\"]", "zorder", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(add_already_zordered(
+            &tagged("[\"id\", \"value\"]", "zorder", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(!add_already_zordered(
+            &tagged("[\"value\",\"id\"]", "zorder", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(!add_already_zordered(
+            &tagged("[\"id\",\"value\"]", "kdtree", "1048576"),
+            &columns,
+            1_048_576
+        ));
+        assert!(!add_already_zordered(
+            &tagged("[\"id\",\"value\"]", "zorder", "1"),
+            &columns,
+            1_048_576
+        ));
+        let mut untagged = tagged("[\"id\",\"value\"]", "zorder", "1048576");
+        untagged.tags = None;
+        assert!(!add_already_zordered(&untagged, &columns, 1_048_576));
+    }
+
+    #[test]
+    fn zorder_tagged_file_with_deletion_vector_is_not_skipped() {
+        let columns = vec!["id".to_string(), "value".to_string()];
+        let mut with_dv = tagged("[\"id\",\"value\"]", "zorder", "1048576");
+        with_dv.deletion_vector = Some(crate::kernel::DeletionVectorDescriptor {
+            storage_type: crate::kernel::StorageType::UuidRelativePath,
+            path_or_inline_dv: "vBn[lx{q8@P<9BNH/isA".to_string(),
+            offset: Some(1),
+            size_in_bytes: 36,
+            cardinality: 2,
+        });
+        assert!(!add_already_zordered(&with_dv, &columns, 1_048_576));
+    }
 }
 
 #[cfg(test)]
@@ -1598,6 +1819,37 @@ mod compact_planner_tests {
         assert_eq!(stats.planner_strategy, PlannerStrategy::PreserveLocality);
         assert!(stats.preserved_stable_order);
         assert_eq!(stats.max_bin_span_files, 3);
+    }
+
+    fn zorder_input(sizes: &[u64]) -> MergeBin {
+        let mut bin = MergeBin::new();
+        for (ordinal, size) in sizes.iter().enumerate() {
+            bin.add(candidate(ordinal, *size).add);
+        }
+        bin
+    }
+
+    #[test]
+    fn test_zorder_bins_without_limit_keep_whole_partition() {
+        let bins = plan_zorder_bins(zorder_input(&[6, 3, 6, 3]), None).unwrap();
+
+        let planned_ordinals = bins.iter().map(ordinals).collect::<Vec<_>>();
+        assert_eq!(planned_ordinals, vec![vec![0, 1, 2, 3]]);
+    }
+
+    #[test]
+    fn test_zorder_bins_split_at_input_limit() {
+        let bins = plan_zorder_bins(zorder_input(&[6, 3, 6, 4, 10]), NonZeroU64::new(10)).unwrap();
+
+        let planned_ordinals = bins.iter().map(ordinals).collect::<Vec<_>>();
+        assert_eq!(planned_ordinals, vec![vec![0, 1], vec![2, 3], vec![4]]);
+    }
+
+    #[test]
+    fn test_zorder_bins_reject_file_larger_than_limit() {
+        let err = plan_zorder_bins(zorder_input(&[3, 11]), NonZeroU64::new(10)).unwrap_err();
+
+        assert!(err.to_string().contains("part-1.parquet is 11 bytes"));
     }
 
     #[test]
@@ -1913,6 +2165,100 @@ pub(super) mod zorder {
                     .with_type(OptimizeType::ZOrder(vec!["moDified".into()]))
                     .await;
                 assert!(res.is_ok());
+            }
+
+            /// Issue <https://github.com/delta-io/delta-rs/issues/4071>
+            #[tokio::test]
+            async fn test_zorder_second_run_without_new_data_is_noop() {
+                use arrow_schema::Field;
+                use arrow_schema::Schema as ArrowSchema;
+                use futures::TryStreamExt;
+
+                let schema = Arc::new(ArrowSchema::new(vec![
+                    Field::new("id", DataType::Int64, false),
+                    Field::new("value", DataType::Int32, true),
+                ]));
+                let batch = |ids: Vec<i64>| {
+                    let values = ids.iter().map(|id| *id as i32).collect::<Vec<_>>();
+                    RecordBatch::try_new(
+                        schema.clone(),
+                        vec![
+                            Arc::new(arrow::array::Int64Array::from(ids)),
+                            Arc::new(arrow::array::Int32Array::from(values)),
+                        ],
+                    )
+                    .unwrap()
+                };
+
+                let table = DeltaTable::new_in_memory()
+                    .write(vec![batch(vec![1, 3, 5])])
+                    .with_save_mode(crate::protocol::SaveMode::Append)
+                    .await
+                    .unwrap();
+                let table = table
+                    .write(vec![batch(vec![2, 4, 6])])
+                    .with_save_mode(crate::protocol::SaveMode::Append)
+                    .await
+                    .unwrap();
+
+                let (table, metrics) = table
+                    .optimize()
+                    .with_type(OptimizeType::ZOrder(vec!["id".into(), "value".into()]))
+                    .await
+                    .unwrap();
+                assert_eq!(metrics.num_files_removed, 2);
+                assert!(metrics.num_files_added > 0);
+                let version = table.version().unwrap();
+
+                let (table, metrics) = table
+                    .optimize()
+                    .with_type(OptimizeType::ZOrder(vec!["id".into(), "value".into()]))
+                    .await
+                    .unwrap();
+                assert_eq!(metrics.num_files_added, 0);
+                assert_eq!(metrics.num_files_removed, 0);
+                assert_eq!(metrics.total_files_skipped, metrics.total_considered_files);
+                assert!(metrics.total_considered_files > 0);
+                assert_eq!(table.version(), Some(version));
+
+                let files = table
+                    .get_active_add_actions_by_partitions(&[])
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap();
+                assert!(!files.is_empty());
+                for file in &files {
+                    let tags = file.tags().expect("z-ordered file is tagged");
+                    assert_eq!(
+                        tags.get("ZCUBE_ZORDER_BY")
+                            .and_then(|value| value.as_deref()),
+                        Some("[\"id\",\"value\"]")
+                    );
+                    assert_eq!(
+                        tags.get("ZCUBE_ZORDER_CURVE")
+                            .and_then(|value| value.as_deref()),
+                        Some("zorder")
+                    );
+                    assert!(
+                        tags.get("OPTIMIZE_TARGET_SIZE")
+                            .and_then(|value| value.as_deref())
+                            .is_some()
+                    );
+                }
+
+                let table = table
+                    .write(vec![batch(vec![7, 8, 9])])
+                    .with_save_mode(crate::protocol::SaveMode::Append)
+                    .await
+                    .unwrap();
+                let version = table.version().unwrap();
+                let (table, metrics) = table
+                    .optimize()
+                    .with_type(OptimizeType::ZOrder(vec!["id".into(), "value".into()]))
+                    .await
+                    .unwrap();
+                assert!(metrics.num_files_removed > 0);
+                assert!(table.version().unwrap() > version);
             }
 
             /// Issue <https://github.com/delta-io/delta-rs/issues/2834>
